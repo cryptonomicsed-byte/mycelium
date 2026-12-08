@@ -52,6 +52,7 @@ var Store = class {
     transport: "sse"
   };
   listeners = /* @__PURE__ */ new Set();
+  resources = /* @__PURE__ */ new Map();
   get() {
     return this.state;
   }
@@ -104,6 +105,68 @@ var Store = class {
     const findingsById = new Map(findings.map((f) => [f.id, f]));
     this.state = { ...this.state, findingsById };
     this.notify();
+  }
+  /* ---------------- Resource cache (work package Phase 2 Part 0 #1) ----------------
+   *
+   * Shared typed cache for the REST collections views fetch on their own
+   * timers (agents, alerts, skills, picks, ...). One entry per key:
+   * dedupes concurrent fetches, serves stale-while-revalidate within the
+   * TTL, and reports loading/error through the same subscription channel
+   * as the live state so a view can render all three states from one
+   * subscribe(). Views that just want "fetch it and hold it" call
+   * resource(); callers that need the in-flight state read resourceState().
+   */
+  resource(key, fetcher, opts) {
+    const existing = this.resources.get(key);
+    if (existing?.promise) return existing.promise;
+    const ttlMs = opts?.ttlMs ?? 3e4;
+    if (existing?.data != null && !existing.error && Date.now() - existing.fetchedAt < ttlMs) {
+      return Promise.resolve(existing.data);
+    }
+    const entry = {
+      data: existing?.data ?? null,
+      loading: true,
+      error: "",
+      fetchedAt: existing?.fetchedAt ?? 0,
+      promise: null
+    };
+    const promise = fetcher().then((data) => {
+      this.resources.set(key, {
+        data,
+        loading: false,
+        error: "",
+        fetchedAt: Date.now(),
+        promise: null
+      });
+      this.notify();
+      return data;
+    }).catch((err) => {
+      this.resources.set(key, {
+        data: null,
+        loading: false,
+        error: err instanceof Error ? err.message : String(err),
+        fetchedAt: Date.now(),
+        promise: null
+      });
+      this.notify();
+      throw err;
+    });
+    entry.promise = promise;
+    this.resources.set(key, entry);
+    this.notify();
+    return promise;
+  }
+  /** Current cache entry for a key (data/loading/error), or undefined if never requested. */
+  resourceState(key) {
+    return this.resources.get(key);
+  }
+  /** Cached data for a key, or null. Pure read — never triggers a fetch. */
+  select(key) {
+    return this.resources.get(key)?.data ?? null;
+  }
+  /** Drop a cache entry so the next resource() call refetches (e.g. after a mutation). */
+  invalidateResource(key) {
+    if (this.resources.delete(key)) this.notify();
   }
 };
 var store = new Store();
@@ -756,6 +819,195 @@ var LockScreen = class extends MyceliumElement {
   }
 };
 
+// src/components/bottom-nav.ts
+var NAV_ROUTES = [
+  { path: "/live", label: "Live" },
+  { path: "/traces", label: "Traces" },
+  { path: "/findings", label: "Findings" },
+  { path: "/alerts", label: "Alerts" },
+  { path: "/agents", label: "Agents" }
+];
+var BottomNav = class extends MyceliumElement {
+  onHash = () => this.render();
+  connectedCallback() {
+    window.addEventListener("hashchange", this.onHash);
+    this.render();
+  }
+  disconnectedCallback() {
+    window.removeEventListener("hashchange", this.onHash);
+  }
+  render() {
+    const current = location.hash.replace(/^#/, "").split("?")[0] || "/live";
+    this.innerHTML = `
+      <nav class="bottom-nav" aria-label="Primary">
+        ${NAV_ROUTES.map(
+      (r) => `
+          <a class="bottom-nav-item ${current === r.path ? "active" : ""}"
+             href="#${esc(r.path)}" data-path="${esc(r.path)}">${esc(r.label)}</a>
+        `
+    ).join("")}
+      </nav>
+    `;
+  }
+};
+
+// src/components/command-palette.ts
+function score(query, text) {
+  if (!query) return 1;
+  const t = text.toLowerCase();
+  let ti = 0;
+  let run = 0;
+  let best = 0;
+  for (const ch of query) {
+    const idx = t.indexOf(ch, ti);
+    if (idx < 0) return 0;
+    run = idx === ti ? run + 1 : 1;
+    best = Math.max(best, run);
+    ti = idx + 1;
+  }
+  return best;
+}
+var CommandPalette = class extends MyceliumElement {
+  items = [];
+  filtered = [];
+  selected = 0;
+  open = false;
+  agentsLoaded = false;
+  onKeydown = (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      this.toggle();
+      return;
+    }
+    if (!this.open) return;
+    if (e.key === "Escape") {
+      this.close();
+    } else if (e.key === "ArrowDown") {
+      e.preventDefault();
+      this.selected = Math.min(this.filtered.length - 1, this.selected + 1);
+      this.renderList();
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      this.selected = Math.max(0, this.selected - 1);
+      this.renderList();
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      const item = this.filtered[this.selected];
+      if (item) {
+        this.close();
+        item.navigate();
+      }
+    }
+  };
+  connectedCallback() {
+    window.addEventListener("keydown", this.onKeydown);
+    this.onDisconnect(() => window.removeEventListener("keydown", this.onKeydown));
+    this.render();
+    this.mount();
+  }
+  render() {
+    this.innerHTML = `
+      <div class="cmdk-overlay" data-el="overlay" hidden>
+        <div class="cmdk" role="dialog" aria-label="Command palette">
+          <input type="text" class="cmdk-input" data-el="input"
+                 placeholder="Go to\u2026 (view or agent)" autocomplete="off" />
+          <div class="cmdk-list" data-el="list"></div>
+        </div>
+      </div>
+    `;
+    const overlay = this.querySelector('[data-el="overlay"]');
+    overlay.addEventListener("click", (e) => {
+      if (e.target === overlay) this.close();
+    });
+    this.querySelector('[data-el="input"]').addEventListener("input", (e) => {
+      this.query = e.target.value;
+      this.selected = 0;
+      this.renderList();
+    });
+  }
+  query = "";
+  mount() {
+    this.onDisconnect(
+      store.subscribe(() => {
+        if (this.open && !this.agentsLoaded) this.loadAgents();
+      })
+    );
+  }
+  async loadAgents() {
+    this.agentsLoaded = true;
+    try {
+      const res = await store.resource("agents", () => api.agents());
+      this.buildItems(res.agents);
+      if (this.open) this.renderList();
+    } catch {
+      this.buildItems([]);
+    }
+  }
+  buildItems(agents) {
+    this.items = [
+      ...ROUTES.map((r) => ({
+        label: r.label,
+        hint: "view",
+        navigate: () => {
+          location.hash = r.path;
+        }
+      })),
+      ...agents.map((a2) => ({
+        label: a2.name,
+        hint: `${a2.trace_count} traces \u2014 open in Trace Explorer`,
+        navigate: () => {
+          location.hash = `#/traces?agent=${encodeURIComponent(a2.name)}`;
+        }
+      }))
+    ];
+  }
+  toggle() {
+    this.open ? this.close() : this.show();
+  }
+  show() {
+    this.open = true;
+    this.querySelector('[data-el="overlay"]').hidden = false;
+    if (!this.agentsLoaded) this.loadAgents();
+    else this.buildItems(store.select("agents")?.agents ?? []);
+    this.query = "";
+    const input = this.querySelector('[data-el="input"]');
+    input.value = "";
+    this.selected = 0;
+    this.renderList();
+    input.focus();
+  }
+  close() {
+    this.open = false;
+    this.querySelector('[data-el="overlay"]').hidden = true;
+  }
+  renderList() {
+    const list = this.querySelector('[data-el="list"]');
+    if (!list) return;
+    this.filtered = this.items.map((item) => ({ item, s: Math.max(score(this.query, item.label), score(this.query, item.hint) / 2) })).filter((x3) => x3.s > 0).sort((a2, b) => b.s - a2.s).slice(0, 12).map((x3) => x3.item);
+    if (this.query && !this.filtered.length) {
+      list.innerHTML = `<div class="cmdk-empty">No match for \u201C${esc(this.query)}\u201D</div>`;
+      return;
+    }
+    list.innerHTML = this.filtered.map(
+      (item, i) => `
+        <div class="cmdk-item ${i === this.selected ? "selected" : ""}" data-i="${i}">
+          <b>${esc(item.label)}</b>
+          <span class="muted">${esc(item.hint)}</span>
+        </div>`
+    ).join("");
+    list.querySelectorAll(".cmdk-item").forEach((el) => {
+      el.addEventListener("click", () => {
+        const item = this.filtered[Number(el.dataset.i)];
+        if (item) {
+          this.close();
+          item.navigate();
+        }
+      });
+    });
+    list.querySelector(".cmdk-item.selected")?.scrollIntoView({ block: "nearest" });
+  }
+};
+
 // src/views/live.ts
 var KINDS = [
   "tool_call",
@@ -926,6 +1178,86 @@ var LiveView = class extends MyceliumElement {
   }
 };
 
+// src/components/virtual-table.ts
+var VirtualTable = class {
+  rows = [];
+  opts;
+  onScroll = () => this.renderWindow();
+  constructor(opts) {
+    this.opts = opts;
+    opts.viewport.classList.add("virtual-scroll");
+    opts.viewport.addEventListener("scroll", this.onScroll, { passive: true });
+  }
+  setRows(rows) {
+    this.rows = rows;
+    this.renderStructure();
+  }
+  /** Viewport is going away (view unmounted / full re-render) — drop the listener. */
+  destroy() {
+    this.opts.viewport.removeEventListener("scroll", this.onScroll);
+  }
+  renderStructure() {
+    const cols = this.opts.columns.map((c2) => `<th>${esc(c2.header)}</th>`).join("");
+    const total = this.rows.length * this.opts.rowHeight;
+    this.opts.viewport.innerHTML = `
+      <table class="data-table virtual-table">
+        <thead><tr>${cols}</tr></thead>
+        <tbody>
+          <tr class="virtual-spacer" data-el="top"><td colspan="${this.opts.columns.length}" style="height:0"></td></tr>
+          <tr class="virtual-spacer" data-el="bottom"><td colspan="${this.opts.columns.length}" style="height:${total}px"></td></tr>
+        </tbody>
+      </table>
+      ${this.opts.footerNote ? this.opts.footerNote() : ""}
+    `;
+    this.opts.viewport.scrollTop = 0;
+    this.renderWindow();
+  }
+  renderWindow() {
+    const vp = this.opts.viewport;
+    const top = vp.querySelector('[data-el="top"]');
+    const bottom = vp.querySelector('[data-el="bottom"]');
+    if (!top || !bottom) return;
+    const { rowHeight } = this.opts;
+    const first = Math.max(0, Math.floor(vp.scrollTop / rowHeight) - 5);
+    const visible = Math.ceil(vp.clientHeight / rowHeight) + 10;
+    const last = Math.min(this.rows.length, first + visible);
+    vp.querySelectorAll('[data-el="window"]').forEach((el) => el.remove());
+    const slice = this.rows.slice(first, last);
+    for (const row of slice) {
+      const tr = document.createElement("tr");
+      tr.setAttribute("data-el", "window");
+      tr.style.height = `${rowHeight}px`;
+      if (this.opts.rowAttrs) {
+        for (const [k, v] of Object.entries(this.opts.rowAttrs(row))) {
+          tr.setAttribute(k, v);
+        }
+        tr.classList.add("row-clickable");
+      }
+      tr.innerHTML = this.opts.columns.map((c2) => `<td>${c2.render(row)}</td>`).join("");
+      if (this.opts.onRowClick) {
+        tr.addEventListener("click", () => this.opts.onRowClick(row));
+      }
+      top.after(tr);
+    }
+    top.querySelector("td").style.height = `${first * rowHeight}px`;
+    bottom.querySelector("td").style.height = `${(this.rows.length - last) * rowHeight}px`;
+  }
+};
+
+// src/components/ui.ts
+function stateHtml(loading, error, count, emptyMsg, errorPrefix = "Failed to load") {
+  if (error) {
+    return `<div class="empty-state state-error">${esc(errorPrefix)}: ${esc(error)}</div>`;
+  }
+  if (loading && !count) {
+    return `<div class="empty-state">Loading\u2026</div>`;
+  }
+  if (!count) {
+    return `<div class="empty-state">${emptyMsg}</div>`;
+  }
+  return "";
+}
+
 // src/export.ts
 function download(blob, filename) {
   const url = URL.createObjectURL(blob);
@@ -968,7 +1300,26 @@ async function copyAsCurl(apiPath) {
   }
 }
 
+// src/prefs.ts
+var PREFIX = "myc:pref:";
+function loadPref(key, fallback) {
+  try {
+    const raw = localStorage.getItem(PREFIX + key);
+    if (raw === null) return fallback;
+    return JSON.parse(raw);
+  } catch {
+    return fallback;
+  }
+}
+function savePref(key, value) {
+  try {
+    localStorage.setItem(PREFIX + key, JSON.stringify(value));
+  } catch {
+  }
+}
+
 // src/views/traces.ts
+var ROW_HEIGHT = 33;
 var KINDS2 = [
   "tool_call",
   "decision",
@@ -994,11 +1345,13 @@ var TracesView = class extends MyceliumElement {
   loading = true;
   error = "";
   exhausted = false;
+  vtable = null;
   render() {
     const q = hashQuery();
-    this.agent = q.get("agent") ?? "";
-    this.kind = q.get("kind") ?? "";
-    this.outcome = q.get("outcome") ?? "";
+    this.agent = q.get("agent") ?? loadPref("traces.agent", "");
+    this.kind = q.get("kind") ?? loadPref("traces.kind", "");
+    this.outcome = q.get("outcome") ?? loadPref("traces.outcome", "");
+    this.search = loadPref("traces.search", "");
     this.innerHTML = `
       <div class="view-header">
         <h2>Trace Explorer</h2>
@@ -1012,7 +1365,7 @@ var TracesView = class extends MyceliumElement {
             <option value="">All outcomes</option>
             ${OUTCOMES2.map((o) => `<option value="${o}" ${o === this.outcome ? "selected" : ""}>${o}</option>`).join("")}
           </select>
-          <input type="text" data-f="search" placeholder="search action/target\u2026" size="18" />
+          <input type="text" data-f="search" placeholder="search action/target\u2026" size="18" value="${esc(this.search)}" />
           <button class="secondary" data-act="export-csv">\u2913 CSV</button>
           <button class="secondary" data-act="export-json">\u2913 JSON</button>
           <button class="secondary" data-act="curl" title="Copy this query as a curl command">curl</button>
@@ -1025,9 +1378,13 @@ var TracesView = class extends MyceliumElement {
     `;
     const refetch = () => {
       this.syncHash();
+      savePref("traces.agent", this.agent);
+      savePref("traces.kind", this.kind);
+      savePref("traces.outcome", this.outcome);
       traceChangedFilter("traces", `agent=${this.agent};kind=${this.kind};outcome=${this.outcome}`);
       this.rows = [];
       this.exhausted = false;
+      this.openId = null;
       this.fetchPage();
     };
     this.querySelector('[data-f="agent"]').addEventListener("change", (e) => {
@@ -1044,6 +1401,7 @@ var TracesView = class extends MyceliumElement {
     });
     this.querySelector('[data-f="search"]').addEventListener("input", (e) => {
       this.search = e.target.value.toLowerCase();
+      savePref("traces.search", this.search);
       this.renderBody();
     });
     this.querySelector('[data-act="more"]').addEventListener("click", () => this.fetchPage());
@@ -1111,18 +1469,39 @@ var TracesView = class extends MyceliumElement {
   renderBody() {
     const body = this.querySelector('[data-el="body"]');
     if (!body) return;
-    if (this.error) {
-      body.innerHTML = `<div class="empty-state">Failed to load traces: ${esc(this.error)}</div>`;
-      return;
-    }
-    if (this.loading && !this.rows.length) {
-      body.innerHTML = `<div class="empty-state">Loading\u2026</div>`;
-      return;
-    }
     const rows = this.visibleRows();
-    if (!rows.length) {
-      body.innerHTML = `<div class="empty-state">No traces match \u2014 either the filters are too
-        narrow or the agents haven't emitted anything matching yet.</div>`;
+    const state = stateHtml(
+      this.loading,
+      this.error,
+      rows.length,
+      "No traces match \u2014 either the filters are too narrow or the agents haven't emitted anything matching yet.",
+      "Failed to load traces"
+    );
+    if (state && !(this.loading && this.rows.length)) {
+      body.innerHTML = state;
+      this.vtable = null;
+      return;
+    }
+    if (!this.openId) {
+      this.vtable = new VirtualTable({
+        viewport: body,
+        rowHeight: ROW_HEIGHT,
+        columns: [
+          { header: "Time", render: (t) => `<span class="muted" title="${esc(t.ts)}">${esc(relTime(t.ts))}</span>` },
+          { header: "Agent", render: (t) => esc(t.agent) },
+          { header: "Kind", render: (t) => esc(t.kind) },
+          { header: "Action", render: (t) => `<code>${esc(t.action)}</code>` },
+          { header: "Target", render: (t) => `<span class="muted">${esc(t.target.slice(0, 48))}</span>` },
+          { header: "Outcome", render: (t) => `<span class="${t.outcome === "failure" ? "sell" : t.outcome === "success" ? "buy" : "muted"}">${esc(t.outcome)}</span>` }
+        ],
+        rowAttrs: (t) => `data-id="${esc(t.id)}" title="expand"`,
+        onRowClick: (t) => {
+          this.openId = this.openId === t.id ? null : t.id;
+          this.renderBody();
+        },
+        footerNote: () => this.exhausted ? `<p class="muted">\u2014 end of substrate \u2014</p>` : ""
+      });
+      this.vtable.setRows(rows);
       return;
     }
     body.innerHTML = `
@@ -1153,6 +1532,7 @@ var TracesView = class extends MyceliumElement {
         this.renderBody();
       })
     );
+    this.vtable = null;
   }
 };
 function prettyTrace(t) {
@@ -1562,7 +1942,7 @@ var PoolsView = class extends MyceliumElement {
           <div class="pool-stat muted">farm cron: every 20 min</div>
         </div>
       </div>
-      <div class="pool-footer muted">refreshes every 60s \xB7 last update ${h.ts ? esc(relTime(h.ts)) : "\u2014"}</div>
+      <div class="pool-footer muted">refreshes every 60s \xB7 last update ${h.ts ? esc(relTime(new Date(h.ts).toISOString())) : "\u2014"}</div>
     `;
   }
 };
@@ -1575,8 +1955,10 @@ var STATES = [
 ];
 var VIBRATE_THRESHOLD = 0.8;
 var FindingsView = class extends MyceliumElement {
-  miner = "";
-  minConfidence = 0;
+  // Filters persist across reloads (Part 0 #5): miner choice and the
+  // confidence threshold survive via localStorage under myc:pref:*.
+  miner = loadPref("findings.miner", "");
+  minConfidence = loadPref("findings.minConfidence", 0);
   seenIds = /* @__PURE__ */ new Set();
   lastMapRef = null;
   render() {
@@ -1587,8 +1969,8 @@ var FindingsView = class extends MyceliumElement {
           <select data-f="miner"><option value="">All miners</option></select>
           <label>
             min confidence
-            <input type="range" data-f="conf" min="0" max="0.95" step="0.05" value="0" />
-            <span data-el="conf-val">0%</span>
+            <input type="range" data-f="conf" min="0" max="0.95" step="0.05" value="${this.minConfidence}" />
+            <span data-el="conf-val">${Math.round(this.minConfidence * 100)}%</span>
           </label>
         </div>
       </div>
@@ -1601,12 +1983,14 @@ var FindingsView = class extends MyceliumElement {
     `;
     this.querySelector('[data-f="miner"]').addEventListener("change", (e) => {
       this.miner = e.target.value;
+      savePref("findings.miner", this.miner);
       traceChangedFilter("findings", `miner=${this.miner}`);
       this.renderGroups();
     });
     const confInput = this.querySelector('[data-f="conf"]');
     confInput.addEventListener("input", () => {
       this.minConfidence = Number(confInput.value);
+      savePref("findings.minConfidence", this.minConfidence);
       this.querySelector('[data-el="conf-val"]').textContent = `${Math.round(this.minConfidence * 100)}%`;
       this.renderGroups();
     });
@@ -1649,9 +2033,10 @@ var FindingsView = class extends MyceliumElement {
     const minersKey = miners.join(",");
     if (minerSel.dataset.minersKey !== minersKey) {
       minerSel.dataset.minersKey = minersKey;
-      const current = minerSel.value;
+      const current = minerSel.value || this.miner;
       minerSel.innerHTML = `<option value="">All miners</option>` + miners.map((m2) => `<option value="${esc(m2)}">${esc(m2)}</option>`).join("");
-      minerSel.value = current;
+      minerSel.value = miners.includes(this.miner) ? this.miner : current;
+      this.miner = minerSel.value;
     }
     const filtered = all.filter(
       (f) => (!this.miner || f.miner === this.miner) && f.confidence >= this.minConfidence
@@ -3262,60 +3647,59 @@ var AlertsView = class extends MyceliumElement {
 // src/views/agents.ts
 var STALE_MS = 10 * 60 * 1e3;
 var DEAD_MS = 60 * 60 * 1e3;
+var AGENTS_KEY = "agents";
 var AgentsView = class extends MyceliumElement {
-  agents = [];
-  loading = true;
-  error = "";
   render() {
     this.innerHTML = `
       <div class="view-header">
         <h2>Agents</h2>
         <span class="sub">who writes to the substrate</span>
         <div class="view-filters">
+          <button class="secondary" data-act="refresh">\u21BB</button>
           <button class="secondary" data-act="export-csv">\u2913 CSV</button>
           <button class="secondary" data-act="export-json">\u2913 JSON</button>
         </div>
       </div>
       <div data-el="body"></div>
     `;
+    this.querySelector('[data-act="refresh"]').addEventListener("click", () => {
+      store.invalidateResource(AGENTS_KEY);
+      this.load();
+    });
     this.querySelector('[data-act="export-csv"]').addEventListener(
       "click",
-      () => downloadCSV(this.agents, "agents")
+      () => downloadCSV(store.select(AGENTS_KEY)?.agents ?? [], "agents")
     );
     this.querySelector('[data-act="export-json"]').addEventListener(
       "click",
-      () => downloadJSON(this.agents, "agents")
+      () => downloadJSON(store.select(AGENTS_KEY)?.agents ?? [], "agents")
     );
   }
   mount() {
-    this.fetch();
-    const t = setInterval(() => this.fetch(), 3e4);
+    this.load();
+    const unsub = store.subscribe(() => this.renderBody());
+    this.onDisconnect(unsub);
+    const t = setInterval(() => this.renderBody(), 3e4);
     this.onDisconnect(() => clearInterval(t));
   }
-  async fetch() {
-    try {
-      const res = await api.agents();
-      this.agents = res.agents;
-      this.error = "";
-    } catch (err) {
-      this.error = err instanceof Error ? err.message : String(err);
-    }
-    this.loading = false;
-    this.renderBody();
+  load() {
+    store.resource(AGENTS_KEY, () => api.agents(), { ttlMs: 2e4 }).catch(() => {
+    });
   }
   renderBody() {
     const body = this.querySelector('[data-el="body"]');
     if (!body) return;
-    if (this.loading) {
-      body.innerHTML = `<div class="empty-state">Loading\u2026</div>`;
-      return;
-    }
-    if (this.error) {
-      body.innerHTML = `<div class="empty-state">Failed to load agents: ${esc(this.error)}</div>`;
-      return;
-    }
-    if (!this.agents.length) {
-      body.innerHTML = `<div class="empty-state">Nothing has written to the substrate yet.</div>`;
+    const entry = store.resourceState(AGENTS_KEY);
+    const agents = entry?.data?.agents ?? [];
+    const state = stateHtml(
+      entry?.loading ?? true,
+      entry?.error ?? "",
+      agents.length,
+      "Nothing has written to the substrate yet.",
+      "Failed to load agents"
+    );
+    if (state) {
+      body.innerHTML = state;
       return;
     }
     const now2 = Date.now();
@@ -3323,7 +3707,7 @@ var AgentsView = class extends MyceliumElement {
       <table class="data-table">
         <thead><tr><th>Agent</th><th>Health</th><th>Traces</th><th>Last active</th><th>Error rate</th><th>Kinds</th></tr></thead>
         <tbody>
-          ${this.agents.map((a2) => {
+          ${agents.map((a2) => {
       const age = now2 - Date.parse(a2.last_seen);
       const health = age < STALE_MS ? `<span class="badge badge--skill">active</span>` : age < DEAD_MS ? `<span class="badge badge--alert">stale</span>` : `<span class="badge badge--config_fix">dead</span>`;
       const kinds = Object.entries(a2.kinds).sort((x3, y3) => y3[1] - x3[1]).map(([k, n]) => `<span class="vote">${esc(k)}:${n}</span>`).join(" ");
@@ -3875,6 +4259,8 @@ var WT_ORIGIN = "https://127.0.0.1:8812";
 customElements.define("myc-status-bar", StatusBar);
 customElements.define("myc-finding-card", FindingCard);
 customElements.define("myc-lock-screen", LockScreen);
+customElements.define("myc-bottom-nav", BottomNav);
+customElements.define("myc-command-palette", CommandPalette);
 customElements.define("myc-live-view", LiveView);
 customElements.define("myc-traces-view", TracesView);
 customElements.define("myc-council-view", CouncilView);
@@ -3954,6 +4340,8 @@ async function bootstrap() {
   outlet.className = "view-outlet";
   body.appendChild(outlet);
   startRouter(outlet);
+  body.appendChild(document.createElement("myc-bottom-nav"));
+  body.appendChild(document.createElement("myc-command-palette"));
 }
 bootstrap();
 //# sourceMappingURL=main.js.map

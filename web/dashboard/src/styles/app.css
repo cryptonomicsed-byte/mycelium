@@ -355,3 +355,114 @@ tr.row-clickable { cursor: pointer; }
 .pool-stat.bad { color: #e77; }
 .pool-footer { margin-top: 0.9em; font-size: 0.8em; }
 .conf-bar__fill.warn { background: #c96; }
+
+/* ---------- Phase 2 Part 0: virtual tables, bottom nav, command palette ---------- */
+
+/* Virtualized tables: the viewport clips and scrolls; the header sticks. */
+.virtual-scroll {
+  max-height: 70vh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.virtual-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--bg, #0e0e0e);
+}
+.virtual-table td {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 320px;
+}
+.state-error {
+  color: var(--sell, #ff6b6b);
+}
+
+/* Mobile bottom nav: fixed bar, thumb-reachable, hidden where the full
+   header nav is already visible. */
+.bottom-nav {
+  display: none;
+}
+@media (max-width: 768px) {
+  .bottom-nav {
+    display: flex;
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 50;
+    background: var(--bg, #0e0e0e);
+    border-top: 1px solid var(--border, #2a2a2a);
+    padding: 0.35em 0.5em calc(0.35em + env(safe-area-inset-bottom, 0px));
+    justify-content: space-around;
+  }
+  .bottom-nav-item {
+    flex: 1;
+    text-align: center;
+    padding: 0.45em 0.2em;
+    border-radius: 8px;
+    font-size: 0.85em;
+    color: var(--muted, #9a9a9a);
+    text-decoration: none;
+  }
+  .bottom-nav-item.active {
+    color: var(--fg, #f5f5f5);
+    background: var(--panel, #1a1a1a);
+  }
+  /* Keep the bar from covering the last rows of a view. */
+  body {
+    padding-bottom: 3.6em;
+  }
+}
+
+/* Command palette (Cmd/Ctrl+K). */
+.cmdk-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 12vh 1em 0;
+}
+.cmdk {
+  width: min(560px, 100%);
+  background: var(--panel, #1a1a1a);
+  border: 1px solid var(--border, #2a2a2a);
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
+}
+.cmdk-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0.7em 0.9em;
+  font-size: 1em;
+  background: transparent;
+  border: none;
+  border-bottom: 1px solid var(--border, #2a2a2a);
+  color: var(--fg, #f5f5f5);
+  outline: none;
+}
+.cmdk-list {
+  max-height: 46vh;
+  overflow-y: auto;
+}
+.cmdk-item {
+  padding: 0.55em 0.9em;
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  gap: 1em;
+  align-items: baseline;
+}
+.cmdk-item.selected {
+  background: var(--panel-2, #242424);
+}
+.cmdk-empty {
+  padding: 0.8em 0.9em;
+  color: var(--muted, #9a9a9a);
+}

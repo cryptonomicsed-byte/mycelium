@@ -8,10 +8,15 @@
 // filtered view is a shareable URL. The router only matches on the path
 // segment, so the query part is ours to manage here.
 import { MyceliumElement, esc, relTime } from "../components/base.js";
+import { VirtualTable } from "../components/virtual-table.js";
+import { stateHtml } from "../components/ui.js";
 import { api } from "../api.js";
 import { traceChangedFilter } from "../trace.js";
 import { downloadCSV, downloadJSON, copyAsCurl } from "../export.js";
+import { loadPref, savePref } from "../prefs.js";
 import type { Trace, Kind, Outcome } from "../types.js";
+
+const ROW_HEIGHT = 33; // must match .virtual-table td line-height + padding in app.css
 
 const KINDS: Kind[] = [
   "tool_call", "decision", "memory_write", "error",
@@ -35,13 +40,16 @@ export class TracesView extends MyceliumElement {
   private loading = true;
   private error = "";
   private exhausted = false;
+  private vtable: VirtualTable<Trace> | null = null;
 
   protected render() {
-    // Seed filters from the deep link before first fetch.
+    // Seed filters from the deep link first, then from stored prefs
+    // (Part 0 #5) -- a shared URL always wins over stale local state.
     const q = hashQuery();
-    this.agent = q.get("agent") ?? "";
-    this.kind = q.get("kind") ?? "";
-    this.outcome = q.get("outcome") ?? "";
+    this.agent = q.get("agent") ?? loadPref("traces.agent", "");
+    this.kind = q.get("kind") ?? loadPref("traces.kind", "");
+    this.outcome = q.get("outcome") ?? loadPref("traces.outcome", "");
+    this.search = loadPref("traces.search", "");
 
     this.innerHTML = `
       <div class="view-header">
@@ -56,7 +64,7 @@ export class TracesView extends MyceliumElement {
             <option value="">All outcomes</option>
             ${OUTCOMES.map((o) => `<option value="${o}" ${o === this.outcome ? "selected" : ""}>${o}</option>`).join("")}
           </select>
-          <input type="text" data-f="search" placeholder="search action/target…" size="18" />
+          <input type="text" data-f="search" placeholder="search action/target…" size="18" value="${esc(this.search)}" />
           <button class="secondary" data-act="export-csv">⤓ CSV</button>
           <button class="secondary" data-act="export-json">⤓ JSON</button>
           <button class="secondary" data-act="curl" title="Copy this query as a curl command">curl</button>
@@ -70,9 +78,13 @@ export class TracesView extends MyceliumElement {
 
     const refetch = () => {
       this.syncHash();
+      savePref("traces.agent", this.agent);
+      savePref("traces.kind", this.kind);
+      savePref("traces.outcome", this.outcome);
       traceChangedFilter("traces", `agent=${this.agent};kind=${this.kind};outcome=${this.outcome}`);
       this.rows = [];
       this.exhausted = false;
+      this.openId = null;
       this.fetchPage();
     };
     this.querySelector<HTMLInputElement>('[data-f="agent"]')!.addEventListener("change", (e) => {
@@ -89,6 +101,7 @@ export class TracesView extends MyceliumElement {
     });
     this.querySelector<HTMLInputElement>('[data-f="search"]')!.addEventListener("input", (e) => {
       this.search = (e.target as HTMLInputElement).value.toLowerCase();
+      savePref("traces.search", this.search);
       this.renderBody();
     });
     this.querySelector('[data-act="more"]')!.addEventListener("click", () => this.fetchPage());
@@ -168,18 +181,42 @@ export class TracesView extends MyceliumElement {
   private renderBody() {
     const body = this.querySelector<HTMLElement>('[data-el="body"]');
     if (!body) return;
-    if (this.error) {
-      body.innerHTML = `<div class="empty-state">Failed to load traces: ${esc(this.error)}</div>`;
-      return;
-    }
-    if (this.loading && !this.rows.length) {
-      body.innerHTML = `<div class="empty-state">Loading…</div>`;
-      return;
-    }
     const rows = this.visibleRows();
-    if (!rows.length) {
-      body.innerHTML = `<div class="empty-state">No traces match — either the filters are too
-        narrow or the agents haven't emitted anything matching yet.</div>`;
+    const state = stateHtml(
+      this.loading,
+      this.error,
+      rows.length,
+      "No traces match — either the filters are too narrow or the agents haven't emitted anything matching yet.",
+      "Failed to load traces",
+    );
+    if (state && !(this.loading && this.rows.length)) {
+      body.innerHTML = state;
+      this.vtable = null;
+      return;
+    }
+    // An expanded JSON drawer has variable height, which breaks the fixed
+    // row-height contract of the virtual table -- the plain full render
+    // below only runs while a drawer is open (Part 0 #2).
+    if (!this.openId) {
+      this.vtable = new VirtualTable<Trace>({
+        viewport: body,
+        rowHeight: ROW_HEIGHT,
+        columns: [
+          { header: "Time", render: (t) => `<span class="muted" title="${esc(t.ts)}">${esc(relTime(t.ts))}</span>` },
+          { header: "Agent", render: (t) => esc(t.agent) },
+          { header: "Kind", render: (t) => esc(t.kind) },
+          { header: "Action", render: (t) => `<code>${esc(t.action)}</code>` },
+          { header: "Target", render: (t) => `<span class="muted">${esc(t.target.slice(0, 48))}</span>` },
+          { header: "Outcome", render: (t) => `<span class="${t.outcome === "failure" ? "sell" : t.outcome === "success" ? "buy" : "muted"}">${esc(t.outcome)}</span>` },
+        ],
+        rowAttrs: (t) => `data-id="${esc(t.id)}" title="expand"`,
+        onRowClick: (t) => {
+          this.openId = this.openId === t.id ? null : t.id;
+          this.renderBody();
+        },
+        footerNote: () => (this.exhausted ? `<p class="muted">— end of substrate —</p>` : ""),
+      });
+      this.vtable.setRows(rows);
       return;
     }
     body.innerHTML = `
@@ -216,6 +253,7 @@ export class TracesView extends MyceliumElement {
         this.renderBody();
       }),
     );
+    this.vtable = null;
   }
 }
 

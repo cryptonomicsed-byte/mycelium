@@ -4,6 +4,7 @@
 // grouping, filtering, and reacting to a high-confidence finding landing
 // live (one buzz, only while the tab is focused -- not spam).
 import { MyceliumElement, esc } from "../components/base.js";
+import { loadPref, savePref } from "../prefs.js";
 import { store } from "../store.js";
 import { traceChangedFilter } from "../trace.js";
 import type { Finding, FindingState } from "../types.js";
@@ -16,8 +17,10 @@ const STATES: { key: FindingState; label: string }[] = [
 const VIBRATE_THRESHOLD = 0.8;
 
 export class FindingsView extends MyceliumElement {
-  private miner = "";
-  private minConfidence = 0;
+  // Filters persist across reloads (Part 0 #5): miner choice and the
+  // confidence threshold survive via localStorage under myc:pref:*.
+  private miner = loadPref("findings.miner", "");
+  private minConfidence = loadPref("findings.minConfidence", 0);
   private seenIds = new Set<string>();
   private lastMapRef: Map<string, Finding> | null = null;
 
@@ -29,8 +32,8 @@ export class FindingsView extends MyceliumElement {
           <select data-f="miner"><option value="">All miners</option></select>
           <label>
             min confidence
-            <input type="range" data-f="conf" min="0" max="0.95" step="0.05" value="0" />
-            <span data-el="conf-val">0%</span>
+            <input type="range" data-f="conf" min="0" max="0.95" step="0.05" value="${this.minConfidence}" />
+            <span data-el="conf-val">${Math.round(this.minConfidence * 100)}%</span>
           </label>
         </div>
       </div>
@@ -44,12 +47,14 @@ export class FindingsView extends MyceliumElement {
 
     this.querySelector('[data-f="miner"]')!.addEventListener("change", (e) => {
       this.miner = (e.target as HTMLSelectElement).value;
+      savePref("findings.miner", this.miner);
       traceChangedFilter("findings", `miner=${this.miner}`);
       this.renderGroups();
     });
     const confInput = this.querySelector<HTMLInputElement>('[data-f="conf"]')!;
     confInput.addEventListener("input", () => {
       this.minConfidence = Number(confInput.value);
+      savePref("findings.minConfidence", this.minConfidence);
       this.querySelector('[data-el="conf-val"]')!.textContent = `${Math.round(this.minConfidence * 100)}%`;
       this.renderGroups();
     });
@@ -98,11 +103,14 @@ export class FindingsView extends MyceliumElement {
     const minersKey = miners.join(",");
     if (minerSel.dataset.minersKey !== minersKey) {
       minerSel.dataset.minersKey = minersKey;
-      const current = minerSel.value;
+      const current = minerSel.value || this.miner;
       minerSel.innerHTML =
         `<option value="">All miners</option>` +
         miners.map((m) => `<option value="${esc(m)}">${esc(m)}</option>`).join("");
-      minerSel.value = current;
+      // Restore the persisted miner (Part 0 #5) once its option exists;
+      // if that miner has no findings yet, fall back to All.
+      minerSel.value = miners.includes(this.miner) ? this.miner : current;
+      this.miner = minerSel.value;
     }
 
     const filtered = all.filter(

@@ -92,7 +92,7 @@ export class PoolsView extends MyceliumElement {
           <div class="pool-stat muted">farm cron: every 20 min</div>
         </div>
       </div>
-      <div class="pool-footer muted">refreshes every 60s · last update ${h.ts ? esc(relTime(h.ts)) : "—"}</div>
+      <div class="pool-footer muted">refreshes every 60s · last update ${h.ts ? esc(relTime(new Date(h.ts).toISOString())) : "—"}</div>
     `;
   }
 }

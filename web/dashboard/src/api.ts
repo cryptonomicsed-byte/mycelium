@@ -5,7 +5,7 @@
 // MYCELIUM_GATEWAY_DEV_CORS=1 on the Go side).
 import type {
   Trace, Finding, MinerStat, ProvenanceStatus, ProvenanceChain, GatewayStatus,
-  Kind, Outcome, AgentStat, SkillEntry, AlertResult, StatsBucket, Pick,
+  Kind, Outcome, AgentStat, SkillEntry, AlertResult, StatsBucket, Pick, PoolHealth,
 } from "./types.js";
 import { store } from "./store.js";
 

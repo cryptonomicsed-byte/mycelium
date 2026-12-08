@@ -3,6 +3,8 @@
 import { StatusBar } from "./components/status-bar.js";
 import { FindingCard } from "./components/finding-card.js";
 import { LockScreen } from "./components/lock-screen.js";
+import { BottomNav } from "./components/bottom-nav.js";
+import { CommandPalette } from "./components/command-palette.js";
 import { LiveView } from "./views/live.js";
 import { TracesView } from "./views/traces.js";
 import { CouncilView } from "./views/council.js";
@@ -31,6 +33,8 @@ const WT_ORIGIN = "https://127.0.0.1:8812";
 customElements.define("myc-status-bar", StatusBar);
 customElements.define("myc-finding-card", FindingCard);
 customElements.define("myc-lock-screen", LockScreen);
+customElements.define("myc-bottom-nav", BottomNav);
+customElements.define("myc-command-palette", CommandPalette);
 customElements.define("myc-live-view", LiveView);
 customElements.define("myc-traces-view", TracesView);
 customElements.define("myc-council-view", CouncilView);
@@ -137,6 +141,11 @@ async function bootstrap() {
   outlet.className = "view-outlet";
   body.appendChild(outlet);
   startRouter(outlet);
+
+  // Phase 2 Part 0: mobile bottom nav (hidden on desktop via CSS) and the
+  // Cmd/Ctrl+K command palette, both self-wiring once appended.
+  body.appendChild(document.createElement("myc-bottom-nav"));
+  body.appendChild(document.createElement("myc-command-palette"));
 }
 
 bootstrap();

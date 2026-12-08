@@ -42,6 +42,7 @@ class Store {
     transport: "sse",
   };
   private listeners = new Set<Listener>();
+  private resources = new Map<string, ResourceEntry<unknown>>();
 
   get(): Readonly<AppState> {
     return this.state;
@@ -109,6 +110,88 @@ class Store {
     this.state = { ...this.state, findingsById };
     this.notify();
   }
+
+  /* ---------------- Resource cache (work package Phase 2 Part 0 #1) ----------------
+   *
+   * Shared typed cache for the REST collections views fetch on their own
+   * timers (agents, alerts, skills, picks, ...). One entry per key:
+   * dedupes concurrent fetches, serves stale-while-revalidate within the
+   * TTL, and reports loading/error through the same subscription channel
+   * as the live state so a view can render all three states from one
+   * subscribe(). Views that just want "fetch it and hold it" call
+   * resource(); callers that need the in-flight state read resourceState().
+   */
+  resource<T>(
+    key: string,
+    fetcher: () => Promise<T>,
+    opts?: { ttlMs?: number },
+  ): Promise<T> {
+    const existing = this.resources.get(key) as ResourceEntry<T> | undefined;
+    // In-flight dedupe: a second caller during a fetch joins the first's promise.
+    if (existing?.promise) return existing.promise;
+    const ttlMs = opts?.ttlMs ?? 30_000;
+    if (existing?.data != null && !existing.error && Date.now() - existing.fetchedAt < ttlMs) {
+      return Promise.resolve(existing.data);
+    }
+    const entry: ResourceEntry<T> = {
+      data: existing?.data ?? null,
+      loading: true,
+      error: "",
+      fetchedAt: existing?.fetchedAt ?? 0,
+      promise: null,
+    };
+    const promise = fetcher()
+      .then((data) => {
+        this.resources.set(key, {
+          data,
+          loading: false,
+          error: "",
+          fetchedAt: Date.now(),
+          promise: null,
+        });
+        this.notify();
+        return data;
+      })
+      .catch((err) => {
+        this.resources.set(key, {
+          data: null,
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+          fetchedAt: Date.now(),
+          promise: null,
+        });
+        this.notify();
+        throw err;
+      });
+    entry.promise = promise;
+    this.resources.set(key, entry as ResourceEntry<unknown>);
+    this.notify();
+    return promise;
+  }
+
+  /** Current cache entry for a key (data/loading/error), or undefined if never requested. */
+  resourceState<T>(key: string): ResourceEntry<T> | undefined {
+    return this.resources.get(key) as ResourceEntry<T> | undefined;
+  }
+
+  /** Cached data for a key, or null. Pure read — never triggers a fetch. */
+  select<T>(key: string): T | null {
+    return (this.resources.get(key) as ResourceEntry<T> | undefined)?.data ?? null;
+  }
+
+  /** Drop a cache entry so the next resource() call refetches (e.g. after a mutation). */
+  invalidateResource(key: string) {
+    if (this.resources.delete(key)) this.notify();
+  }
+}
+
+export interface ResourceEntry<T> {
+  data: T | null;
+  loading: boolean;
+  error: string;
+  fetchedAt: number;
+  /** Non-null while a fetch is in flight; the in-flight dedupe handle. */
+  promise: Promise<T> | null;
 }
 
 export const store = new Store();
